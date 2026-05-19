@@ -17,7 +17,7 @@ def _connect():
         dbname=settings.db_name,
         user=settings.db_user,
         password=settings.db_password,
-        options=f"-c search_path={settings.db_schema}",
+        options=f"-c search_path={settings.db_schema},public",
     )
     register_vector(conn)
     return conn

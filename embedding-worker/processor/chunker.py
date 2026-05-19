@@ -62,10 +62,12 @@ def _chunk_text(text: str, chunk_size: int, overlap: int) -> list[Chunk]:
                 "token_count": _estimate_tokens(chunk_content),
             })
 
-        # Slide forward, keeping `overlap` chars of context
-        start = end - overlap
-        if start >= end:  # safety guard against zero-length progress
+        # Slide forward, keeping `overlap` chars of context.
+        # If end - overlap <= start the text is shorter than overlap; stop.
+        next_start = end - overlap
+        if next_start <= start:
             break
+        start = next_start
 
     return chunks
 
