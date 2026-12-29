@@ -31,13 +31,14 @@ public class TenantService {
         Tenant tenant = tenantRepository.findById(tenantId)
                 .orElseThrow(() -> new EntityNotFoundException("Tenant not found: " + tenantId));
 
-        if (userRepository.existsByEmailAndTenantId(request.email(), tenantId)) {
-            throw new UserAlreadyExistsException("User already exists with email: " + request.email());
+        String email = AuthService.normalizeEmail(request.email());
+        if (userRepository.existsByEmail(email)) {
+            throw new UserAlreadyExistsException("An account with this email already exists");
         }
 
         User user = new User();
         user.setTenant(tenant);
-        user.setEmail(request.email());
+        user.setEmail(email);
         user.setPasswordHash(passwordEncoder.encode(request.password()));
         user.setRole(request.role());
         user = userRepository.save(user);

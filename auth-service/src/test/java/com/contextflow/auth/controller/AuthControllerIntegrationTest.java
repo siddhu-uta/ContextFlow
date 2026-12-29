@@ -2,17 +2,27 @@ package com.contextflow.auth.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -20,18 +30,21 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import com.contextflow.auth.dto.CreateUserRequest;
 import com.contextflow.auth.dto.LoginRequest;
 import com.contextflow.auth.dto.RefreshTokenRequest;
 import com.contextflow.auth.dto.RegisterTenantRequest;
 import com.contextflow.auth.dto.TokenResponse;
+import com.contextflow.auth.entity.UserRole;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
+@AutoConfigureObservability // tests disable metrics export by default
 @SuppressWarnings("resource") // Testcontainers lifecycle managed by JUnit Jupiter extension
 class AuthControllerIntegrationTest {
 
     @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("pgvector/pgvector:pg16")
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("pgvector/pgvector:0.8.7-pg16")
             .withDatabaseName("contextflow")
             .withUsername("contextflow")
             .withPassword("contextflow")
@@ -49,10 +62,14 @@ class AuthControllerIntegrationTest {
         registry.add("spring.datasource.password", postgres::getPassword);
         registry.add("spring.data.redis.host", redis::getHost);
         registry.add("spring.data.redis.port", redis::getFirstMappedPort);
+        registry.add("jwt.secret", () -> "integration-test-secret-not-used-anywhere-else");
     }
 
     @Autowired
     private TestRestTemplate restTemplate;
+
+    @Autowired
+    private JdbcTemplate jdbc;
 
     // ── Register ─────────────────────────────────────────────────────────────
 
@@ -206,6 +223,114 @@ class AuthControllerIntegrationTest {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
     }
 
+    @Test
+    void logout_revokesRefreshTokens() {
+        TokenResponse tokens = register();
+        restTemplate.exchange("/api/v1/auth/logout", HttpMethod.POST,
+                new HttpEntity<>(bearer(tokens)), Void.class);
+
+        assertThat(refresh(tokens.refreshToken())).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    // ── Account lockout ───────────────────────────────────────────────────────
+
+    @Test
+    void register_withSomeoneElsesEmail_doesNotBreakTheirLogin() {
+        RegisterTenantRequest victim = uniqueRegisterRequest();
+        restTemplate.postForEntity("/api/v1/auth/register", victim, TokenResponse.class);
+
+        for (String email : List.of(victim.adminEmail(), victim.adminEmail().toUpperCase())) {
+            HttpStatusCode attack = restTemplate.postForEntity("/api/v1/auth/register", new RegisterTenantRequest(
+                    "Attacker", uniqueSlug(), email, "attacker-pass"), String.class).getStatusCode();
+
+            assertThat(login(victim)).as("login after attack with %s", email).isEqualTo(HttpStatus.OK);
+            assertThat(attack).isEqualTo(HttpStatus.CONFLICT);
+        }
+    }
+
+    @Test
+    void createUser_withEmailFromAnotherTenant_returns409() {
+        RegisterTenantRequest other = uniqueRegisterRequest();
+        restTemplate.postForEntity("/api/v1/auth/register", other, TokenResponse.class);
+
+        ResponseEntity<String> response = restTemplate.exchange("/api/v1/tenants/users", HttpMethod.POST,
+                new HttpEntity<>(new CreateUserRequest(other.adminEmail(), "password123", UserRole.VIEWER),
+                        bearer(register())), String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(login(other)).isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    void register_sameEmailConcurrently_createsExactlyOneAccount() throws Exception {
+        String email = "race-" + UUID.randomUUID() + "@test.com";
+        List<HttpStatusCode> results = inParallel(8, () -> restTemplate.postForEntity("/api/v1/auth/register",
+                new RegisterTenantRequest("Race", uniqueSlug(), email, "password123"), String.class).getStatusCode());
+
+        assertThat(results).filteredOn(s -> s.equals(HttpStatus.CREATED)).hasSize(1);
+        assertThat(results).filteredOn(s -> s.equals(HttpStatus.CONFLICT)).hasSize(7);
+    }
+
+    // ── Refresh races ─────────────────────────────────────────────────────────
+
+    @Test
+    void refresh_sameTokenConcurrently_succeedsExactlyOnce() throws Exception {
+        for (int round = 0; round < 5; round++) {
+            String token = register().refreshToken();
+            List<HttpStatusCode> results = inParallel(8, () -> refresh(token));
+            assertThat(results).as("round %d", round)
+                    .filteredOn(s -> s.equals(HttpStatus.OK)).hasSize(1);
+        }
+    }
+
+    // ── Account status and roles ──────────────────────────────────────────────
+
+    @Test
+    void inactiveUser_cannotLoginOrRefresh() {
+        RegisterTenantRequest req = uniqueRegisterRequest();
+        TokenResponse tokens = restTemplate.postForEntity(
+                "/api/v1/auth/register", req, TokenResponse.class).getBody();
+        jdbc.update("UPDATE auth.users SET status = 'INACTIVE' WHERE id = ?", tokens.userId());
+
+        assertThat(login(req)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(refresh(tokens.refreshToken())).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void suspendedTenant_cannotLoginOrRefresh() {
+        RegisterTenantRequest req = uniqueRegisterRequest();
+        TokenResponse tokens = restTemplate.postForEntity(
+                "/api/v1/auth/register", req, TokenResponse.class).getBody();
+        jdbc.update("UPDATE auth.tenants SET status = 'SUSPENDED' WHERE id = ?", tokens.tenantId());
+
+        assertThat(login(req)).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(refresh(tokens.refreshToken())).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void viewer_listingUsers_returns403() {
+        HttpHeaders admin = bearer(register());
+        CreateUserRequest viewer = new CreateUserRequest(
+                "viewer-" + UUID.randomUUID() + "@test.com", "password123", UserRole.VIEWER);
+        restTemplate.exchange("/api/v1/tenants/users", HttpMethod.POST,
+                new HttpEntity<>(viewer, admin), String.class);
+        TokenResponse viewerTokens = restTemplate.postForEntity("/api/v1/auth/login",
+                new LoginRequest(viewer.email(), viewer.password()), TokenResponse.class).getBody();
+
+        ResponseEntity<String> response = restTemplate.exchange("/api/v1/tenants/users", HttpMethod.GET,
+                new HttpEntity<>(bearer(viewerTokens)), String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void noToken_returns401_andPrometheusIsScrapable() {
+        assertThat(restTemplate.getForEntity("/api/v1/tenants/users", String.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(restTemplate.getForEntity("/actuator/prometheus", String.class).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+    }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private TokenResponse register() {
@@ -222,6 +347,41 @@ class AuthControllerIntegrationTest {
                 "admin-" + id + "@test.com",
                 "password123"
         );
+    }
+
+    private HttpStatusCode login(RegisterTenantRequest account) {
+        return restTemplate.postForEntity("/api/v1/auth/login",
+                new LoginRequest(account.adminEmail(), account.adminPassword()), String.class).getStatusCode();
+    }
+
+    private HttpStatusCode refresh(String refreshToken) {
+        return restTemplate.postForEntity("/api/v1/auth/refresh",
+                new RefreshTokenRequest(refreshToken), String.class).getStatusCode();
+    }
+
+    private static HttpHeaders bearer(TokenResponse tokens) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(tokens.accessToken());
+        return headers;
+    }
+
+    /** Releases all callers from one barrier so they really do overlap. */
+    private static <T> List<T> inParallel(int callers, Callable<T> call) throws Exception {
+        CyclicBarrier start = new CyclicBarrier(callers);
+        try (ExecutorService pool = Executors.newFixedThreadPool(callers)) {
+            List<Future<T>> futures = new ArrayList<>();
+            for (int i = 0; i < callers; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    return call.call();
+                }));
+            }
+            List<T> results = new ArrayList<>();
+            for (Future<T> future : futures) {
+                results.add(future.get());
+            }
+            return results;
+        }
     }
 
     private String uniqueSlug() {

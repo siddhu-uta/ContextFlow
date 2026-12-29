@@ -1,6 +1,7 @@
 package com.contextflow.auth.service;
 
 import java.time.Instant;
+import java.util.Locale;
 import java.util.UUID;
 
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -12,16 +13,20 @@ import com.contextflow.auth.dto.RegisterTenantRequest;
 import com.contextflow.auth.dto.TokenResponse;
 import com.contextflow.auth.entity.RefreshToken;
 import com.contextflow.auth.entity.Tenant;
+import com.contextflow.auth.entity.TenantStatus;
 import com.contextflow.auth.entity.User;
 import com.contextflow.auth.entity.UserRole;
+import com.contextflow.auth.entity.UserStatus;
 import com.contextflow.auth.exception.InvalidCredentialsException;
 import com.contextflow.auth.exception.InvalidTokenException;
 import com.contextflow.auth.exception.TenantSlugAlreadyExistsException;
+import com.contextflow.auth.exception.UserAlreadyExistsException;
 import com.contextflow.auth.repository.RefreshTokenRepository;
 import com.contextflow.auth.repository.TenantRepository;
 import com.contextflow.auth.repository.UserRepository;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 import lombok.RequiredArgsConstructor;
 
 @Service
@@ -40,6 +45,11 @@ public class AuthService {
             throw new TenantSlugAlreadyExistsException("Slug already taken: " + request.slug());
         }
 
+        String email = normalizeEmail(request.adminEmail());
+        if (userRepository.existsByEmail(email)) {
+            throw new UserAlreadyExistsException("An account with this email already exists");
+        }
+
         Tenant tenant = new Tenant();
         tenant.setName(request.organizationName());
         tenant.setSlug(request.slug());
@@ -47,7 +57,7 @@ public class AuthService {
 
         User admin = new User();
         admin.setTenant(tenant);
-        admin.setEmail(request.adminEmail());
+        admin.setEmail(email);
         admin.setPasswordHash(passwordEncoder.encode(request.adminPassword()));
         admin.setRole(UserRole.ADMIN);
         admin = userRepository.save(admin);
@@ -57,10 +67,14 @@ public class AuthService {
 
     @Transactional
     public TokenResponse login(LoginRequest request) {
-        User user = userRepository.findByEmail(request.email())
+        User user = userRepository.findByEmail(normalizeEmail(request.email()))
                 .orElseThrow(() -> new InvalidCredentialsException("Invalid email or password"));
 
         if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            throw new InvalidCredentialsException("Invalid email or password");
+        }
+
+        if (!isActive(user)) {
             throw new InvalidCredentialsException("Invalid email or password");
         }
 
@@ -71,30 +85,41 @@ public class AuthService {
     public TokenResponse refresh(String rawRefreshToken) {
         String tokenHash = jwtService.hashRefreshToken(rawRefreshToken);
 
-        RefreshToken refreshToken = refreshTokenRepository.findByTokenHash(tokenHash)
+        User user = refreshTokenRepository.findUserIdByTokenHash(tokenHash)
+                .flatMap(userRepository::findByIdForUpdate)
                 .orElseThrow(() -> new InvalidTokenException("Invalid or expired refresh token"));
 
-        if (refreshToken.isRevoked() || refreshToken.getExpiresAt().isBefore(Instant.now())) {
-            throw new InvalidTokenException("Refresh token has expired or been revoked");
+        // One conditional UPDATE decides the winner; reading then writing would let several callers in.
+        if (refreshTokenRepository.consume(tokenHash, Instant.now()) != 1 || !isActive(user)) {
+            throw new InvalidTokenException("Invalid or expired refresh token");
         }
 
-        refreshToken.setRevoked(true);
-        refreshTokenRepository.save(refreshToken);
-
-        return issueTokenPair(refreshToken.getUser());
+        return issueTokenPair(user);
     }
 
+    @Transactional
     public void logout(String accessToken) {
+        Claims claims;
         try {
-            Claims claims = jwtService.extractClaims(accessToken);
-            Instant expiry = claims.getExpiration().toInstant();
-            jwtService.blocklistToken(claims.getId(), expiry);
-
-            UUID userId = UUID.fromString(claims.getSubject());
-            refreshTokenRepository.revokeAllForUser(userId);
-        } catch (Exception ignored) {
-            // Token may already be invalid — logout is idempotent
+            claims = jwtService.extractClaims(accessToken);
+        } catch (JwtException e) {
+            return; // An invalid or expired token is already logged out
         }
+
+        // Anything that fails below must reach the caller: a logout that did not happen is not a success.
+        UUID userId = UUID.fromString(claims.getSubject());
+        userRepository.findByIdForUpdate(userId);
+        refreshTokenRepository.revokeAllForUser(userId);
+        jwtService.blocklistToken(claims.getId(), claims.getExpiration().toInstant());
+    }
+
+    static String normalizeEmail(String email) {
+        return email.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean isActive(User user) {
+        return user.getStatus() == UserStatus.ACTIVE
+                && user.getTenant().getStatus() == TenantStatus.ACTIVE;
     }
 
     private TokenResponse issueTokenPair(User user) {
