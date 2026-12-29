@@ -9,7 +9,6 @@ import java.util.UUID;
 
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.contextflow.query.config.QueryProperties;
 import com.contextflow.query.dto.ChunkSearchResult;
@@ -50,10 +49,11 @@ public class QueryService {
         this.meterRegistry = meterRegistry;
     }
 
-    public void executeQuery(String question, UUID tenantId, SseEmitter emitter) {
+    public void executeQuery(String question, UUID tenantId, SseAnswerStream stream) {
+        if (stream.isClosed()) {
+            return; // Timed out, or the user left, while waiting for a free worker
+        }
         Instant start = Instant.now();
-        SseAnswerStream stream = new SseAnswerStream(emitter,
-                Duration.ofSeconds(properties.answerTimeoutSeconds()));
 
         try {
             float[] queryVector = embeddingClient.embedQuery(question);
@@ -82,6 +82,9 @@ public class QueryService {
                 return;
             }
 
+            if (stream.isClosed()) {
+                return; // Nobody is left to read an answer, so don't pay for one
+            }
             StringBuilder answer = new StringBuilder();
             llmService.stream(systemPrompt, question, new AnswerListener() {
 

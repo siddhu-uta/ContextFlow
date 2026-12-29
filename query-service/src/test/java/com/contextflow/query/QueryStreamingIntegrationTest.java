@@ -1,7 +1,11 @@
 package com.contextflow.query;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -20,15 +24,21 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -40,7 +50,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.contextflow.query.event.QueryExecutedEvent;
+import com.contextflow.query.service.AnswerCacheService;
 import com.contextflow.query.service.EmbeddingClient;
+import com.contextflow.query.service.LlmStreamingService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
@@ -55,6 +67,7 @@ import io.jsonwebtoken.security.Keys;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
+@AutoConfigureObservability // tests disable metrics export by default
 @SuppressWarnings("resource")
 class QueryStreamingIntegrationTest {
 
@@ -103,6 +116,12 @@ class QueryStreamingIntegrationTest {
     @MockBean
     private KafkaTemplate<String, QueryExecutedEvent> kafkaTemplate;
 
+    @SpyBean
+    private AnswerCacheService cacheService;
+
+    @Autowired
+    private LlmStreamingService llmService;
+
     private final UUID tenant = UUID.randomUUID();
 
     @BeforeEach
@@ -111,8 +130,10 @@ class QueryStreamingIntegrationTest {
                 "SELECT to_regclass('ingestion.document_chunks') IS NOT NULL", Boolean.class))) {
             jdbc.execute("CREATE EXTENSION IF NOT EXISTS vector; CREATE SCHEMA ingestion");
             Path migrations = Path.of("../ingestion-service/src/main/resources/db/migration");
-            for (String file : List.of("V1__init_ingestion_schema.sql", "V2__add_document_chunks.sql")) {
-                jdbc.execute(Files.readString(migrations.resolve(file)));
+            try (Stream<Path> files = Files.list(migrations)) {
+                for (Path file : files.sorted().toList()) { // V1 to V9; V10 would need a numeric sort
+                    jdbc.execute(Files.readString(file));
+                }
             }
         }
         when(embeddingClient.embedQuery(anyString())).thenReturn(vector(1.0f));
@@ -179,6 +200,46 @@ class QueryStreamingIntegrationTest {
         assertThat(isCached(ask(tenant, "q"))).isFalse();
     }
 
+    @Test
+    void timeLimit_includesTheWaitForAFreeWorker_andEndedQuestionsAreSkipped() throws Exception {
+        addDocument(tenant, "a.txt", "text");
+        when(embeddingClient.embedQuery(anyString())).thenAnswer(call -> {
+            Thread.sleep(4000); // longer than the limit of 3 seconds
+            return vector(1.0f);
+        });
+
+        // Two more than the 10 worker threads
+        ExecutorService clients = Executors.newFixedThreadPool(12);
+        List<CompletableFuture<Long>> questions = IntStream.range(0, 12).mapToObj(i -> CompletableFuture.supplyAsync(() -> {
+            long start = System.nanoTime();
+            try {
+                assertThat(ask(tenant, "q")).extracting(Event::name).containsExactly("error");
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+            return (System.nanoTime() - start) / 1_000_000;
+        }, clients)).toList();
+
+        assertThat(questions.stream().map(CompletableFuture::join)).allMatch(ms -> ms < 5000);
+        Thread.sleep(2000); // the first ten finish and the workers reach the other two
+        verify(embeddingClient, times(10)).embedQuery(anyString());
+        assertThat(promptsReceived).isEmpty();
+        clients.shutdown();
+    }
+
+    // ── Search ────────────────────────────────────────────────────────────────
+
+    @Test
+    void largeTenantCloserToTheQuestion_doesNotHideASmallTenantsDocuments() throws Exception {
+        addChunks(UUID.randomUUID(), 6000, 0.1);
+        addChunks(tenant, 3000, 5); // with fewer, PostgreSQL would not have used the old vector index
+        jdbc.execute("ANALYZE ingestion.document_chunks, ingestion.documents");
+
+        List<Event> events = ask(tenant, "q");
+
+        assertThat(events.get(0).data().get("chunks")).hasSize(5);
+    }
+
     // ── Cache ─────────────────────────────────────────────────────────────────
 
     @Test
@@ -218,6 +279,15 @@ class QueryStreamingIntegrationTest {
         assertThat(text(after)).startsWith("I couldn't find relevant information");
     }
 
+    @Test
+    void cacheKey_includesTheModelSettings() throws Exception {
+        addDocument(tenant, "a.txt", "text");
+        ask(tenant, "q");
+
+        assertThat(llmService.settingsId()).contains("fake-model", "http://127.0.0.1:");
+        verify(cacheService).key(eq(tenant), eq(llmService.settingsId()), any(), anyString(), eq("q"));
+    }
+
     // ── Isolation ─────────────────────────────────────────────────────────────
 
     @Test
@@ -238,6 +308,14 @@ class QueryStreamingIntegrationTest {
                 .POST(HttpRequest.BodyPublishers.ofString("{\"question\":\"q\"}")).build();
 
         assertThat(HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void prometheus_canReadMetricsWithoutAToken() throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + port + "/actuator/prometheus")).build();
+
+        assertThat(HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -292,6 +370,16 @@ class QueryStreamingIntegrationTest {
                 + "VALUES (?, ?, 0, ?, CAST(? AS vector), 1)",
                 id, tenantId, content, java.util.Arrays.toString(vector(1.0f)));
         return id;
+    }
+
+    /** One document whose chunks lie around the question's vector; a larger spread is further away. */
+    private void addChunks(UUID tenantId, int count, double spread) {
+        UUID id = UUID.randomUUID();
+        jdbc.update("INSERT INTO ingestion.documents (id, tenant_id, uploaded_by, original_filename, s3_key, status) "
+                + "VALUES (?, ?, ?, 'many.txt', 'key', 'COMPLETED')", id, tenantId, UUID.randomUUID());
+        jdbc.update("INSERT INTO ingestion.document_chunks (document_id, tenant_id, chunk_index, content, embedding) "
+                + "SELECT ?, ?, n, 'text', (SELECT array_agg(CASE WHEN k = 1 THEN 1 ELSE random() * ? + n * 0 END) "
+                + "FROM generate_series(1, 384) k)::vector FROM generate_series(1, ?) n", id, tenantId, spread, count);
     }
 
     private static float[] vector(float first) {

@@ -1,5 +1,6 @@
 package com.contextflow.query.controller;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
@@ -16,6 +17,7 @@ import com.contextflow.query.config.QueryProperties;
 import com.contextflow.query.dto.QueryRequest;
 import com.contextflow.query.security.TenantAwarePrincipal;
 import com.contextflow.query.service.QueryService;
+import com.contextflow.query.service.SseAnswerStream;
 
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
@@ -51,9 +53,12 @@ public class QueryController {
         TenantAwarePrincipal principal = (TenantAwarePrincipal) authentication.getPrincipal();
 
         SseEmitter emitter = new SseEmitter((properties.answerTimeoutSeconds() + 10) * 1000L);
+        // Created here so that the time limit includes waiting for a free worker
+        SseAnswerStream stream = new SseAnswerStream(emitter,
+                Duration.ofSeconds(properties.answerTimeoutSeconds()));
 
         CompletableFuture.runAsync(
-                () -> queryService.executeQuery(request.question(), principal.tenantId(), emitter),
+                () -> queryService.executeQuery(request.question(), principal.tenantId(), stream),
                 queryExecutor
         );
 

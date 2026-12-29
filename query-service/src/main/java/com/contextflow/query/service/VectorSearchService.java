@@ -20,7 +20,8 @@ public class VectorSearchService {
 
     /**
      * Finds the top-k most semantically similar chunks for a tenant.
-     * Uses pgvector's <=> cosine distance operator.
+     * Compares all of the tenant's chunks with pgvector's <=> cosine distance operator. There is
+     * no vector index on purpose: it searches across tenants first and can leave none for this one.
      * Joins document_chunks with documents to retrieve the source filename for citations.
      */
     public List<ChunkSearchResult> search(UUID tenantId, float[] queryVector, int topK) {

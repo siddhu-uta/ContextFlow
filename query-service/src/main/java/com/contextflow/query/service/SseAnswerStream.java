@@ -15,7 +15,7 @@ import lombok.extern.slf4j.Slf4j;
  * Synchronized because the model's thread and the timeout thread can both try to end it.
  */
 @Slf4j
-class SseAnswerStream {
+public class SseAnswerStream {
 
     private final SseEmitter emitter;
     private boolean closed;
@@ -26,12 +26,16 @@ class SseAnswerStream {
      *              This is also the only signal for a provider that drops the connection
      *              mid-answer, which the model library does not report.
      */
-    SseAnswerStream(SseEmitter emitter, Duration limit) {
+    public SseAnswerStream(SseEmitter emitter, Duration limit) {
         this.emitter = emitter;
         CompletableFuture.delayedExecutor(limit.toMillis(), TimeUnit.MILLISECONDS)
                 .execute(() -> fail("The answer took too long. Please try again."));
         emitter.onError(e -> markClosed());
         emitter.onCompletion(this::markClosed);
+    }
+
+    synchronized boolean isClosed() {
+        return closed;
     }
 
     /** @return false if the client is gone or the stream has ended */
