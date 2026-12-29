@@ -1,6 +1,6 @@
 package com.contextflow.query.service;
 
-import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -27,17 +27,18 @@ public class QueryService {
     private static final String TOPIC_QUERY_EXECUTED = "query.executed";
     private static final String NO_CONTEXT_ANSWER =
             "I couldn't find relevant information in your documents to answer this question.";
+    private static final String FAILURE_MESSAGE = "Something went wrong while answering. Please try again.";
 
     private final EmbeddingClient embeddingClient;
     private final VectorSearchService vectorSearchService;
     private final LlmStreamingService llmService;
-    private final SemanticCacheService cacheService;
+    private final AnswerCacheService cacheService;
     private final KafkaTemplate<String, QueryExecutedEvent> kafkaTemplate;
     private final QueryProperties properties;
     private final MeterRegistry meterRegistry;
 
     public QueryService(EmbeddingClient embeddingClient, VectorSearchService vectorSearchService,
-                        LlmStreamingService llmService, SemanticCacheService cacheService,
+                        LlmStreamingService llmService, AnswerCacheService cacheService,
                         KafkaTemplate<String, QueryExecutedEvent> kafkaTemplate,
                         QueryProperties properties, MeterRegistry meterRegistry) {
         this.embeddingClient = embeddingClient;
@@ -51,88 +52,74 @@ public class QueryService {
 
     public void executeQuery(String question, UUID tenantId, SseEmitter emitter) {
         Instant start = Instant.now();
-        String tenant = tenantId.toString();
-
-        // Per-tenant query execution timer — visible in Grafana as query_execution_seconds
-        Timer.Sample timerSample = Timer.start(meterRegistry);
+        SseAnswerStream stream = new SseAnswerStream(emitter,
+                Duration.ofSeconds(properties.answerTimeoutSeconds()));
 
         try {
-            // 1. Exact-match semantic cache check
-            Optional<String> cached = cacheService.get(tenant, question);
-            if (cached.isPresent()) {
-                Counter.builder("query.cache.hits").tag("tenant", tenant).register(meterRegistry).increment();
-                timerSample.stop(Timer.builder("query.execution").tag("tenant", tenant).register(meterRegistry));
-                streamCachedAnswer(cached.get(), emitter);
-                publishAnalyticsEvent(tenantId, question, 0, true, start);
-                return;
-            }
-            Counter.builder("query.cache.misses").tag("tenant", tenant).register(meterRegistry).increment();
-
-            // 2. Embed the query using the same model as the embedding worker
             float[] queryVector = embeddingClient.embedQuery(question);
-
-            // 3. Vector similarity search — top-k chunks from tenant's documents
             List<ChunkSearchResult> chunks = vectorSearchService.search(tenantId, queryVector, properties.topK());
 
-            // 4. Send source citations to the client before streaming begins
-            emitter.send(SseEmitter.event()
-                    .name("sources")
-                    .data(Map.of(
-                            "chunks", chunks.stream().map(this::toSourceMap).toList(),
-                            "cached", false
-                    )));
-
             if (chunks.isEmpty()) {
-                emitter.send(SseEmitter.event().name("token").data(Map.of("text", NO_CONTEXT_ANSWER)));
-                emitter.send(SseEmitter.event().name("done").data(Map.of()));
-                emitter.complete();
-                timerSample.stop(Timer.builder("query.execution").tag("tenant", tenant).register(meterRegistry));
-                publishAnalyticsEvent(tenantId, question, 0, false, start);
+                sendSources(stream, chunks, false);
+                stream.sendToken(NO_CONTEXT_ANSWER);
+                stream.finish();
+                recordQuery(tenantId, question, 0, false, start);
                 return;
             }
 
-            // 5. Assemble RAG prompt from retrieved chunks
             String systemPrompt = buildSystemPrompt(chunks);
+            String cacheKey = cacheService.key(tenantId, llmService.settingsId(), chunks, systemPrompt, question);
+            Optional<String> cached = cacheService.get(cacheKey);
+            sendSources(stream, chunks, cached.isPresent());
 
-            // 6. Stream LLM response token-by-token — onComplete handles caching + analytics
-            StringBuilder fullAnswer = new StringBuilder();
-            llmService.stream(systemPrompt, question, emitter, fullAnswer, () -> {
-                timerSample.stop(Timer.builder("query.execution").tag("tenant", tenant).register(meterRegistry));
-                Counter.builder("query.executions").tag("tenant", tenant).register(meterRegistry).increment();
-                cacheService.put(tenant, question, fullAnswer.toString());
-                publishAnalyticsEvent(tenantId, question, chunks.size(), false, start);
+            if (cached.isPresent()) {
+                // Word by word, so a cached answer looks the same to the client
+                for (String word : cached.get().split("(?<=\\s)")) {
+                    stream.sendToken(word);
+                }
+                stream.finish();
+                recordQuery(tenantId, question, chunks.size(), true, start);
+                return;
+            }
+
+            StringBuilder answer = new StringBuilder();
+            llmService.stream(systemPrompt, question, new AnswerListener() {
+
+                @Override
+                public void onToken(String text) {
+                    answer.append(text);
+                    stream.sendToken(text);
+                }
+
+                @Override
+                public void onComplete(boolean finished) {
+                    stream.finish();
+                    // A cut-off answer is shown once but never remembered
+                    if (finished) {
+                        cacheService.put(cacheKey, answer.toString());
+                    }
+                    recordQuery(tenantId, question, chunks.size(), false, start);
+                }
+
+                @Override
+                public void onError(Throwable error) {
+                    log.error("Model call failed for tenant {}", tenantId, error);
+                    stream.fail(FAILURE_MESSAGE);
+                }
             });
 
-        } catch (IOException e) {
-            log.error("SSE write failed for tenant {}: {}", tenantId, e.getMessage());
-            emitter.completeWithError(e);
         } catch (Exception e) {
-            log.error("Query failed for tenant {}: {}", tenantId, e.getMessage(), e);
-            try {
-                // Do not send the raw exception message to the client — it may contain
-                // internal details (SQL, stack frames). Log the real cause server-side.
-                emitter.send(SseEmitter.event().name("error")
-                        .data(Map.of("message", "An error occurred processing your request.")));
-            } catch (IOException ignored) {}
-            emitter.completeWithError(e);
+            // The cause stays in the log: it can contain SQL or internal addresses
+            log.error("Query failed for tenant {}", tenantId, e);
+            stream.fail(FAILURE_MESSAGE);
         }
     }
 
-    private void streamCachedAnswer(String answer, SseEmitter emitter) {
-        try {
-            emitter.send(SseEmitter.event()
-                    .name("sources")
-                    .data(Map.of("chunks", List.of(), "cached", true)));
-
-            // Stream cached answer word-by-word to preserve the streaming UX
-            for (String word : answer.split("(?<=\\s)|(?=\\s)")) {
-                emitter.send(SseEmitter.event().name("token").data(Map.of("text", word)));
-            }
-            emitter.send(SseEmitter.event().name("done").data(Map.of()));
-            emitter.complete();
-        } catch (IOException e) {
-            emitter.completeWithError(e);
-        }
+    private void sendSources(SseAnswerStream stream, List<ChunkSearchResult> chunks, boolean cached) {
+        stream.send("sources", Map.of(
+                "chunks", chunks.stream().map(this::toSourceMap).toList(),
+                "cached", cached,
+                "model", llmService.modelName()));
     }
 
     private String buildSystemPrompt(List<ChunkSearchResult> chunks) {
@@ -168,14 +155,18 @@ public class QueryService {
         );
     }
 
-    private void publishAnalyticsEvent(UUID tenantId, String question,
-                                        int chunksRetrieved, boolean cacheHit, Instant start) {
-        long latencyMs = Instant.now().toEpochMilli() - start.toEpochMilli();
-        QueryExecutedEvent event = new QueryExecutedEvent(
-                tenantId.toString(), question, chunksRetrieved, cacheHit, latencyMs, Instant.now()
-        );
-        kafkaTemplate.send(TOPIC_QUERY_EXECUTED, tenantId.toString(), event);
+    private void recordQuery(UUID tenantId, String question, int chunksRetrieved,
+                             boolean cacheHit, Instant start) {
+        Duration latency = Duration.between(start, Instant.now());
+        String tenant = tenantId.toString();
+        Counter.builder(cacheHit ? "query.cache.hits" : "query.cache.misses")
+                .tag("tenant", tenant).register(meterRegistry).increment();
+        Counter.builder("query.executions").tag("tenant", tenant).register(meterRegistry).increment();
+        Timer.builder("query.execution").tag("tenant", tenant).register(meterRegistry).record(latency);
+
+        kafkaTemplate.send(TOPIC_QUERY_EXECUTED, tenant, new QueryExecutedEvent(
+                tenant, question, chunksRetrieved, cacheHit, latency.toMillis(), Instant.now()));
         log.info("Query executed: tenant={} latency={}ms chunks={} cacheHit={}",
-                tenantId, latencyMs, chunksRetrieved, cacheHit);
+                tenantId, latency.toMillis(), chunksRetrieved, cacheHit);
     }
 }

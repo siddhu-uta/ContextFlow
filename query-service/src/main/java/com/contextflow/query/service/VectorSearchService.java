@@ -29,7 +29,8 @@ public class VectorSearchService {
         // Passing vectorLiteral three times: once for similarity calc, once for ordering,
         // and tenant_id is passed as a plain string because ::uuid cast is used inline.
         String sql = """
-                SELECT dc.chunk_index,
+                SELECT dc.document_id,
+                       dc.chunk_index,
                        dc.content,
                        COALESCE(dc.page_number, 1)                           AS page_number,
                        d.original_filename,
@@ -47,6 +48,7 @@ public class VectorSearchService {
         List<ChunkSearchResult> results = jdbcTemplate.query(
                 sql,
                 (rs, rowNum) -> new ChunkSearchResult(
+                        rs.getObject("document_id", UUID.class),
                         rs.getString("original_filename"),
                         rs.getInt("chunk_index"),
                         rs.getString("content"),

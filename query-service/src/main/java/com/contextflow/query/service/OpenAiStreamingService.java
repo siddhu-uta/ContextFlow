@@ -1,73 +1,82 @@
 package com.contextflow.query.service;
 
-import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.contextflow.query.config.QueryProperties;
 
+import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.StreamingResponseHandler;
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
+import dev.langchain4j.model.output.FinishReason;
 import dev.langchain4j.model.output.Response;
-import dev.langchain4j.data.message.AiMessage;
-import lombok.extern.slf4j.Slf4j;
 
+/**
+ * Any server that speaks the OpenAI chat API: OpenAI itself, or a free local model through Ollama.
+ *
+ * Known limit: LangChain4j 0.35 gives no way to cancel a request, so when the user leaves
+ * mid-answer the provider still generates the rest.
+ */
 @Service
 @ConditionalOnProperty(name = "query.llm-mode", havingValue = "openai")
-@Slf4j
 public class OpenAiStreamingService implements LlmStreamingService {
 
+    private static final double TEMPERATURE = 0.3; // Low, to stay close to the retrieved text
+
     private final OpenAiStreamingChatModel model;
+    private final String modelName;
+    private final String settingsId;
 
     public OpenAiStreamingService(QueryProperties props) {
+        if (props.openAiApiKey() == null || props.openAiApiKey().isBlank()) {
+            throw new IllegalStateException("LLM_MODE=openai needs OPENAI_API_KEY. "
+                    + "Local servers such as Ollama accept any value.");
+        }
+        this.modelName = props.openAiModel();
+        this.settingsId = props.openAiBaseUrl() + "|" + modelName + "|" + TEMPERATURE;
         this.model = OpenAiStreamingChatModel.builder()
+                .baseUrl(props.openAiBaseUrl())
                 .apiKey(props.openAiApiKey())
-                .modelName(props.openAiModel())
-                .temperature(0.3)   // Lower temp = more factual, better for RAG
+                .modelName(modelName)
+                .temperature(TEMPERATURE)
+                .timeout(Duration.ofSeconds(60))
                 .build();
     }
 
     @Override
-    public void stream(String systemPrompt, String userQuestion,
-                       SseEmitter emitter, StringBuilder accumulator, Runnable onComplete) {
+    public String modelName() {
+        return modelName;
+    }
+
+    @Override
+    public String settingsId() {
+        return settingsId;
+    }
+
+    @Override
+    public void stream(String systemPrompt, String userQuestion, AnswerListener listener) {
         model.generate(
                 List.of(SystemMessage.from(systemPrompt), UserMessage.from(userQuestion)),
                 new StreamingResponseHandler<AiMessage>() {
 
                     @Override
                     public void onNext(String token) {
-                        accumulator.append(token);
-                        try {
-                            emitter.send(SseEmitter.event()
-                                    .name("token")
-                                    .data(Map.of("text", token)));
-                        } catch (IOException e) {
-                            emitter.completeWithError(e);
-                        }
+                        listener.onToken(token);
                     }
 
                     @Override
                     public void onComplete(Response<AiMessage> response) {
-                        try {
-                            emitter.send(SseEmitter.event().name("done").data(Map.of()));
-                            emitter.complete();
-                            onComplete.run();
-                        } catch (IOException e) {
-                            emitter.completeWithError(e);
-                        }
-                        log.info("LLM streaming complete. Tokens: {}", accumulator.length());
+                        listener.onComplete(response.finishReason() == FinishReason.STOP);
                     }
 
                     @Override
                     public void onError(Throwable error) {
-                        log.error("LLM streaming error: {}", error.getMessage());
-                        emitter.completeWithError(error);
+                        listener.onError(error);
                     }
                 }
         );
