@@ -5,10 +5,12 @@ Model loading and the Kafka consumer thread are mocked so these tests
 run without GPU, a running Kafka broker, or a database connection.
 """
 
+import threading
+from unittest.mock import MagicMock, patch
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from unittest.mock import MagicMock, patch
 
 import embeddings.embedder as embedder_module
 
@@ -57,6 +59,17 @@ def test_ready_model_not_loaded_returns_503(client):
         assert response.status_code == 503
     finally:
         embedder_module._model = original
+
+
+def test_ready_consumer_thread_dead_returns_503(client):
+    """A worker that no longer reads Kafka must not look healthy."""
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    with patch.object(client.app.state, "consumer_thread", dead):
+        response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Kafka consumer stopped"}
 
 
 # ── /embed ────────────────────────────────────────────────────────────────────

@@ -23,12 +23,14 @@ spring:
 
 query:
   openai-api-key: ${OPENAI_API_KEY:}
-  openai-model: gpt-4o-mini
+  openai-base-url: ${OPENAI_BASE_URL:https://api.openai.com/v1}   # Ollama: http://localhost:11434/v1
+  openai-model: ${OPENAI_MODEL:gpt-4o-mini}
   embedding-worker-url: http://localhost:8083
   top-k: 5
   cache-ttl-minutes: 60
+  answer-timeout-seconds: 120
   llm-mode: ${LLM_MODE:mock}   # Set to "openai" with OPENAI_API_KEY for real LLM
-  jwt-secret: ${JWT_SECRET:contextflow-dev-secret-key-must-be-at-least-32-chars-long!!}
+  jwt-secret: ${JWT_SECRET:}   # Required. The service refuses to start without a private value
 
 management:
   endpoints:

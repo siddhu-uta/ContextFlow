@@ -14,6 +14,7 @@ interface Message {
   sources: Source[]
   streaming: boolean
   cached: boolean
+  model: string
 }
 
 export default function ChatPage() {
@@ -50,6 +51,7 @@ export default function ChatPage() {
       sources: [],
       streaming: false,
       cached: false,
+      model: '',
     }
 
     const assistantId = crypto.randomUUID()
@@ -60,6 +62,7 @@ export default function ChatPage() {
       sources: [],
       streaming: true,
       cached: false,
+      model: '',
     }
 
     setMessages(prev => [...prev, userMsg, assistantMsg])
@@ -73,11 +76,11 @@ export default function ChatPage() {
         if (ac.signal.aborted) break
 
         if (event.name === 'sources') {
-          const payload = JSON.parse(event.data) as { chunks: Source[]; cached: boolean }
+          const payload = JSON.parse(event.data) as { chunks: Source[]; cached: boolean; model: string }
           setMessages(prev =>
             prev.map(m =>
               m.id === assistantId
-                ? { ...m, sources: payload.chunks, cached: payload.cached }
+                ? { ...m, sources: payload.chunks, cached: payload.cached, model: payload.model }
                 : m,
             ),
           )
@@ -97,7 +100,7 @@ export default function ChatPage() {
           setMessages(prev =>
             prev.map(m =>
               m.id === assistantId
-                ? { ...m, content: message, streaming: false }
+                ? { ...m, content: m.content ? `${m.content}\n\n${message}` : message, streaming: false }
                 : m,
             ),
           )
@@ -281,6 +284,12 @@ function AssistantMessage({ message }: { message: Message }) {
               </div>
             )}
           </div>
+        )}
+
+        {message.model === 'mock' && (
+          <p className="text-xs text-amber-400">
+            Mock response: no language model was used
+          </p>
         )}
 
         {/* Message bubble */}

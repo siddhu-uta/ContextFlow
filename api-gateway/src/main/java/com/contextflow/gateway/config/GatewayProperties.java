@@ -8,4 +8,8 @@ public record GatewayProperties(
         String authServiceUrl,
         String ingestionServiceUrl,
         String queryServiceUrl
-) {}
+) {
+    public GatewayProperties {
+        JwtSecretPolicy.check(jwtSecret);
+    }
+}

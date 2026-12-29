@@ -8,4 +8,8 @@ public record JwtProperties(
         long accessTokenExpiryMinutes,
         long refreshTokenExpiryDays,
         String issuer
-) {}
+) {
+    public JwtProperties {
+        JwtSecretPolicy.check(secret);
+    }
+}

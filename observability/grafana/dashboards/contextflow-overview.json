@@ -176,7 +176,7 @@
           "legendFormat": "hit rate tenant={{tenant}}"
         }
       ],
-      "title": "Semantic Cache Hit Rate by Tenant",
+      "title": "Answer Cache Hit Rate by Tenant",
       "type": "timeseries"
     },
 

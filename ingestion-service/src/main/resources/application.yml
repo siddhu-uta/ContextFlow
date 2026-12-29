@@ -41,7 +41,7 @@ ingestion:
     access-key: ${INGESTION_S3_ACCESS_KEY:test}
     secret-key: ${INGESTION_S3_SECRET_KEY:test}
   jwt:
-    secret: ${JWT_SECRET:contextflow-dev-secret-key-must-be-at-least-32-chars-long!!}
+    secret: ${JWT_SECRET:}   # Required. The service refuses to start without a private value
     issuer: contextflow
   kafka:
     document-uploaded: document.uploaded

@@ -29,6 +29,8 @@
         <jjwt.version>0.12.5</jjwt.version>
         <aws-sdk.version>2.25.70</aws-sdk.version>
         <langchain4j.version>0.35.0</langchain4j.version>
+        <!-- Boot 3.3.5 manages 1.19.x, which current Docker Engine rejects as too old -->
+        <testcontainers.version>1.21.4</testcontainers.version>
         <spring-cloud.version>2023.0.3</spring-cloud.version>
     </properties>
 

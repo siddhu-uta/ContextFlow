@@ -1,22 +1,13 @@
 package com.contextflow.query.service;
 
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
-
-/**
- * Abstraction over LLM providers.
- * Switch between "openai" and "mock" via query.llm-mode in application.yml.
- */
+/** A language model that streams its answer. Chosen by query.llm-mode: "openai" or "mock". */
 public interface LlmStreamingService {
 
-    /**
-     * Streams an LLM response token by token over the SSE emitter.
-     *
-     * @param systemPrompt  RAG context + instructions assembled from retrieved chunks
-     * @param userQuestion  the original user question
-     * @param emitter       open SSE connection to the client
-     * @param accumulator   collects the full response for caching after streaming ends
-     * @param onComplete    called after the last token is sent (cache write, Kafka event)
-     */
-    void stream(String systemPrompt, String userQuestion,
-                SseEmitter emitter, StringBuilder accumulator, Runnable onComplete);
+    /** Name shown to the user, so a mock answer is never mistaken for a real one. */
+    String modelName();
+
+    /** Everything besides the prompt that can change the answer. Part of the cache key. */
+    String settingsId();
+
+    void stream(String systemPrompt, String userQuestion, AnswerListener listener);
 }

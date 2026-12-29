@@ -2,8 +2,9 @@
 Kafka consumer for document.uploaded events.
 
 Runs in a background thread (started by FastAPI lifespan).
-Manual offset commit after successful processing gives us at-least-once delivery —
-combined with the idempotency guard in vector_store.py, reprocessing is safe.
+Known defects, to be fixed with a crash test that proves them first:
+- commit() commits the whole polled batch, so a crash part-way through skips the rest of it.
+- A failed document is not retried once a later one commits.
 """
 
 import json
@@ -46,11 +47,11 @@ def _consume_loop() -> None:
     try:
         while not _stop_event.is_set():
             records = consumer.poll(timeout_ms=1000)
-            for _tp, messages in records.items():
+            for messages in records.values():
                 for message in messages:
                     _handle_message(consumer, message)
-    except KafkaError as exc:
-        logger.exception("Kafka consumer error: %s", exc)
+    except KafkaError:
+        logger.exception("Kafka consumer error")
     finally:
         consumer.close()
         logger.info("Kafka consumer closed.")
@@ -78,9 +79,8 @@ def _handle_message(consumer: KafkaConsumer, message) -> None:
         logger.error("Malformed event, skipping: %s", exc)
         consumer.commit()  # Don't retry corrupt messages
 
-    except Exception as exc:
-        logger.exception("Unhandled error for document — will NOT commit (will retry): %s", exc)
-        # No commit → Kafka will redeliver on next poll after rebalance/restart
+    except Exception:
+        logger.exception("Processing failed; the document is marked FAILED")
 
 
 def _make_consumer() -> KafkaConsumer:
@@ -89,7 +89,7 @@ def _make_consumer() -> KafkaConsumer:
         bootstrap_servers=settings.kafka_bootstrap_servers,
         group_id=settings.kafka_group_id,
         auto_offset_reset=settings.kafka_auto_offset_reset,
-        enable_auto_commit=False,   # Manual commit for at-least-once guarantee
+        enable_auto_commit=False,   # Committed after each message, see module docstring
         value_deserializer=lambda m: m,  # Raw bytes; we deserialize in _handle_message
         consumer_timeout_ms=-1,     # Block indefinitely in poll
         max_poll_interval_ms=600_000,  # 10 min — embedding can be slow for large docs

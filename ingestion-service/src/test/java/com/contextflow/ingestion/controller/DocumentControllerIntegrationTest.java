@@ -1,6 +1,7 @@
 package com.contextflow.ingestion.controller;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
@@ -18,6 +19,7 @@ import javax.crypto.SecretKey;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -38,16 +40,17 @@ import io.jsonwebtoken.security.Keys;
 
 @SpringBootTest
 @AutoConfigureMockMvc
+@AutoConfigureObservability // tests disable metrics export by default
 @Testcontainers
 @SuppressWarnings("resource") // Testcontainers lifecycle managed by JUnit Jupiter extension
 class DocumentControllerIntegrationTest {
 
     private static final String JWT_SECRET =
-            "contextflow-dev-secret-key-must-be-at-least-32-chars-long!!";
+            "integration-test-secret-not-used-anywhere-else";
 
     @Container
     @SuppressWarnings("resource")
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("pgvector/pgvector:pg16")
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("pgvector/pgvector:0.8.7-pg16")
             .withDatabaseName("contextflow")
             .withUsername("contextflow")
             .withPassword("contextflow")
@@ -59,11 +62,7 @@ class DocumentControllerIntegrationTest {
                 () -> postgres.getJdbcUrl() + "?currentSchema=ingestion");
         registry.add("spring.datasource.username", postgres::getUsername);
         registry.add("spring.datasource.password", postgres::getPassword);
-        // Use a no-op Kafka — we mock KafkaTemplate below
-        registry.add("spring.kafka.bootstrap-servers", () -> "localhost:9092");
-        registry.add("spring.kafka.consumer.auto-offset-reset", () -> "latest");
-        registry.add("spring.autoconfigure.exclude",
-                () -> "org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration");
+        registry.add("ingestion.jwt.secret", () -> JWT_SECRET);
     }
 
     @Autowired
@@ -132,6 +131,19 @@ class DocumentControllerIntegrationTest {
                 .andExpect(status().isAccepted());
     }
 
+    @Test
+    void upload_viewer_returns403AndStoresNothing() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+                "file", "notes.txt", "text/plain", "Hello".getBytes());
+
+        mockMvc.perform(multipart("/api/v1/documents/upload")
+                        .file(file)
+                        .header("Authorization", "Bearer " + token("VIEWER")))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(s3StorageService, kafkaTemplate);
+    }
+
     // ── Status ────────────────────────────────────────────────────────────────
 
     @Test
@@ -163,15 +175,31 @@ class DocumentControllerIntegrationTest {
                 .andExpect(jsonPath("$.content").isArray());
     }
 
+    @Test
+    void listDocuments_viewer_returns200() throws Exception {
+        mockMvc.perform(get("/api/v1/documents")
+                        .header("Authorization", "Bearer " + token("VIEWER")))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void prometheus_isScrapableWithoutToken() throws Exception {
+        mockMvc.perform(get("/actuator/prometheus")).andExpect(status().isOk());
+    }
+
     // ── Helper ────────────────────────────────────────────────────────────────
 
     private String validToken() {
+        return token("ADMIN");
+    }
+
+    private String token(String role) {
         SecretKey key = Keys.hmacShaKeyFor(JWT_SECRET.getBytes(StandardCharsets.UTF_8));
         return Jwts.builder()
                 .id(UUID.randomUUID().toString())
                 .subject(UUID.randomUUID().toString())
                 .claim("tenantId", UUID.randomUUID().toString())
-                .claim("role", "ADMIN")
+                .claim("role", role)
                 .expiration(Date.from(Instant.now().plus(15, ChronoUnit.MINUTES)))
                 .signWith(key)
                 .compact();

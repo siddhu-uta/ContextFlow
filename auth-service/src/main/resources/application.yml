@@ -35,7 +35,7 @@ spring:
       timeout: 2000ms
 
 jwt:
-  secret: ${JWT_SECRET:contextflow-dev-secret-key-must-be-at-least-32-chars-long!!}
+  secret: ${JWT_SECRET:}   # Required. The service refuses to start without a private value
   access-token-expiry-minutes: 15
   refresh-token-expiry-days: 7
   issuer: contextflow

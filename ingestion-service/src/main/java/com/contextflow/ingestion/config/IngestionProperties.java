@@ -11,7 +11,11 @@ public record IngestionProperties(
     public record S3Properties(String endpoint, String bucket, String region,
                                 String accessKey, String secretKey) {}
 
-    public record JwtProperties(String secret, String issuer) {}
+    public record JwtProperties(String secret, String issuer) {
+        public JwtProperties {
+            JwtSecretPolicy.check(secret);
+        }
+    }
 
     public record KafkaTopics(String documentUploaded) {}
 }

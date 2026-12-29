@@ -1,5 +1,6 @@
 package com.contextflow.query.controller;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
@@ -12,9 +13,11 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import com.contextflow.query.config.QueryProperties;
 import com.contextflow.query.dto.QueryRequest;
 import com.contextflow.query.security.TenantAwarePrincipal;
 import com.contextflow.query.service.QueryService;
+import com.contextflow.query.service.SseAnswerStream;
 
 import jakarta.validation.Valid;
 import lombok.extern.slf4j.Slf4j;
@@ -26,9 +29,12 @@ public class QueryController {
 
     private final QueryService queryService;
     private final Executor queryExecutor;
+    private final QueryProperties properties;
 
     public QueryController(QueryService queryService,
-                           @Qualifier("queryExecutor") Executor queryExecutor) {
+                           @Qualifier("queryExecutor") Executor queryExecutor,
+                           QueryProperties properties) {
+        this.properties = properties;
         this.queryService = queryService;
         this.queryExecutor = queryExecutor;
     }
@@ -46,10 +52,13 @@ public class QueryController {
                              Authentication authentication) {
         TenantAwarePrincipal principal = (TenantAwarePrincipal) authentication.getPrincipal();
 
-        SseEmitter emitter = new SseEmitter(120_000L); // 2-minute max for slow LLMs
+        SseEmitter emitter = new SseEmitter((properties.answerTimeoutSeconds() + 10) * 1000L);
+        // Created here so that the time limit includes waiting for a free worker
+        SseAnswerStream stream = new SseAnswerStream(emitter,
+                Duration.ofSeconds(properties.answerTimeoutSeconds()));
 
         CompletableFuture.runAsync(
-                () -> queryService.executeQuery(request.question(), principal.tenantId(), emitter),
+                () -> queryService.executeQuery(request.question(), principal.tenantId(), stream),
                 queryExecutor
         );
 

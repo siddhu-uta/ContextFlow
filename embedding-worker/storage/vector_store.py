@@ -25,13 +25,12 @@ def _connect():
 
 def document_has_chunks(document_id: str) -> bool:
     """Idempotency guard — skip reprocessing if chunks already exist."""
-    with _connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT EXISTS(SELECT 1 FROM document_chunks WHERE document_id = %s LIMIT 1)",
-                (document_id,),
-            )
-            return cur.fetchone()[0]
+    with _connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS(SELECT 1 FROM document_chunks WHERE document_id = %s LIMIT 1)",
+            (document_id,),
+        )
+        return cur.fetchone()[0]
 
 
 def save_chunks(document_id: str, tenant_id: str, chunks: list[dict[str, Any]]) -> int:

@@ -14,3 +14,13 @@ dist/
 venv/
 .venv/
 node_modules/
+
+# Local agent tooling
+.claude-flow/
+.swarm/
+agentdb.rvf*
+ruvector.db
+
+.ruff_cache/
+.pytest_cache/
+*.tsbuildinfo
