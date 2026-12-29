@@ -16,6 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -70,6 +71,9 @@ class AuthControllerIntegrationTest {
 
     @Autowired
     private JdbcTemplate jdbc;
+
+    @Autowired
+    private StringRedisTemplate redisTemplate;
 
     // ── Register ─────────────────────────────────────────────────────────────
 
@@ -167,6 +171,18 @@ class AuthControllerIntegrationTest {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
     }
 
+    @Test
+    void login_ignoresTheCaseOfTheEmail() {
+        String id = uniqueSlug();
+        restTemplate.postForEntity("/api/v1/auth/register", new RegisterTenantRequest(
+                "Corp", id, "Mixed." + id + "@Test.com", "password123"), TokenResponse.class);
+
+        for (String email : List.of("mixed." + id + "@test.com", "MIXED." + id + "@TEST.COM")) {
+            assertThat(restTemplate.postForEntity("/api/v1/auth/login", new LoginRequest(email, "password123"),
+                    String.class).getStatusCode()).as(email).isEqualTo(HttpStatus.OK);
+        }
+    }
+
     // ── Refresh ───────────────────────────────────────────────────────────────
 
     @Test
@@ -207,6 +223,15 @@ class AuthControllerIntegrationTest {
         assertThat(second.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
     }
 
+    @Test
+    void refresh_expiredToken_returns401() {
+        TokenResponse tokens = register();
+        jdbc.update("UPDATE auth.refresh_tokens SET expires_at = now() - interval '1 second' WHERE user_id = ?",
+                tokens.userId());
+
+        assertThat(refresh(tokens.refreshToken())).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
     // ── Logout ────────────────────────────────────────────────────────────────
 
     @Test
@@ -230,6 +255,42 @@ class AuthControllerIntegrationTest {
                 new HttpEntity<>(bearer(tokens)), Void.class);
 
         assertThat(refresh(tokens.refreshToken())).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void logout_blocksTheAccessToken() {
+        TokenResponse tokens = register();
+        int before = redisTemplate.keys("jwt:blocklist:*").size();
+        restTemplate.exchange("/api/v1/auth/logout", HttpMethod.POST,
+                new HttpEntity<>(bearer(tokens)), Void.class);
+
+        assertThat(redisTemplate.keys("jwt:blocklist:*")).hasSize(before + 1);
+        assertThat(restTemplate.exchange("/api/v1/tenants/users", HttpMethod.GET,
+                new HttpEntity<>(bearer(tokens)), String.class).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void logoutDuringRefresh_leavesNoUsableRefreshToken() throws Exception {
+        for (int round = 0; round < 30; round++) {
+            TokenResponse tokens = register();
+            CyclicBarrier start = new CyclicBarrier(2);
+            try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+                Future<?> refresh = pool.submit(() -> {
+                    start.await();
+                    return refresh(tokens.refreshToken());
+                });
+                Future<?> logout = pool.submit(() -> {
+                    start.await();
+                    return restTemplate.exchange("/api/v1/auth/logout", HttpMethod.POST,
+                            new HttpEntity<>(bearer(tokens)), Void.class);
+                });
+                refresh.get();
+                logout.get();
+            }
+            // Refreshing first and then logging out is fine; a token that survives the logout is not
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM auth.refresh_tokens WHERE user_id = ? AND NOT revoked",
+                    Integer.class, tokens.userId())).as("round %d", round).isZero();
+        }
     }
 
     // ── Account lockout ───────────────────────────────────────────────────────
