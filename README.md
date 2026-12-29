@@ -1,263 +1,124 @@
 # ContextFlow
 
-A production-grade, multi-tenant AI document intelligence platform. Upload PDFs, DOCX, or text files; ask questions in natural language; get streaming answers grounded in your documents with source citations.
+A multi-tenant document question-answering app. Upload PDF, DOCX or text files, ask a question, and get a streamed answer with the passages it was based on.
 
-Built as a portfolio project demonstrating distributed systems, async event pipelines, vector search, polyglot microservices, and production observability — the patterns used at scale in real companies.
+It is a portfolio project: four Spring Boot services and a Python worker, joined by Kafka, with search in PostgreSQL. It runs locally with Docker Compose. It is not deployed anywhere, and it is not production-ready. [What does not work yet](#what-does-not-work-yet) says why.
 
----
-
-## Architecture
+## How it works
 
 ```
-                        ┌─────────────────────────────────────────┐
-                        │              Clients / Frontend          │
-                        └────────────────────┬────────────────────┘
-                                             │ HTTPS
-                        ┌────────────────────▼────────────────────┐
-                        │            API Gateway  :8080            │
-                        │  JWT validation · Redis rate limiting    │
-                        │  Header sanitisation · Route fanout      │
-                        └───┬──────────────┬───────────────┬──────┘
-                            │              │               │
-               ┌────────────▼──┐  ┌────────▼──────┐  ┌───▼────────────┐
-               │ Auth Service  │  │Ingestion Svc  │  │ Query Service  │
-               │    :8081      │  │    :8082       │  │    :8084       │
-               │ JWT · Tenants │  │ S3 upload      │  │ RAG assembly   │
-               │ Refresh tokens│  │ Kafka publish  │  │ SSE streaming  │
-               └──────┬────────┘  └───────┬────────┘  └───────┬────────┘
-                      │                   │                    │
-               ┌──────▼────────┐  ┌───────▼───────┐  ┌───────▼────────┐
-               │  PostgreSQL   │  │  Apache Kafka  │  │     Redis      │
-               │  + pgvector   │  │   (KRaft)      │  │ cache · rate   │
-               │  auth schema  │  │document.upload │  │ limit · tokens │
-               │ingestion schema│  └───────┬────────┘  └────────────────┘
-               └───────────────┘          │
-                                  ┌────────▼────────────┐
-                                  │  Embedding Worker   │
-                                  │      :8083 (Python) │
-                                  │  sentence-transform │
-                                  │  pgvector HNSW write│
-                                  └─────────────────────┘
-
-         Observability: Jaeger (traces) · Prometheus (metrics) · Grafana (dashboards)
+Browser ──► API gateway :8090 ──┬─► auth-service        accounts, tokens
+            checks the token,   ├─► ingestion-service ──► S3, PostgreSQL, Kafka
+            limits the rate     └─► query-service ──────► PostgreSQL, Redis, model
+                                                             ▲
+            Kafka ──► embedding-worker (Python) ── chunks and vectors
 ```
 
-### Request flows
+**Upload.** The ingestion service checks the file type, stores the file in S3, saves the document as `PENDING`, publishes an event to Kafka, and returns a job id. The worker extracts the text, splits it, embeds it with `all-MiniLM-L6-v2`, writes the chunks to PostgreSQL, and marks the document `COMPLETED`.
 
-**Document ingestion** — async, decoupled from the HTTP lifecycle:
-```
-POST /api/v1/documents/upload
-  → Gateway validates JWT
-  → Ingestion Service validates file type, uploads to S3, saves Document(PENDING), publishes to Kafka
-  → Returns job ID immediately (202 Accepted)
-  → Embedding Worker consumes event: extract text → chunk → embed → write to pgvector → Document(COMPLETED)
-  → Client polls GET /api/v1/documents/jobs/{jobId}/status
-```
+**Question.** The query service embeds the question with the same model and finds the five closest chunks belonging to the caller's tenant. It sends those sources first, then streams the model's answer.
 
-**RAG query** — streaming, tenant-isolated:
-```
-POST /api/v1/query  →  SSE stream
-  → Gateway rate-limits (2 req/s per tenant), validates JWT
-  → Query Service checks semantic cache (Redis, SHA-256 key)
-  → On miss: embed question via embedding-worker /embed
-  → pgvector cosine similarity search (top-5 chunks, tenant-scoped)
-  → Send "sources" SSE event with citations
-  → Stream LLM response token-by-token via SSE
-  → Cache answer + publish query.executed Kafka event
-```
+## Run it
 
----
-
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| API Gateway | Spring Cloud Gateway 2023.0.3, WebFlux/Netty |
-| Auth Service | Spring Boot 3.3.5, Spring Security, JJWT 0.12.5 |
-| Ingestion Service | Spring Boot 3.3.5, Spring Kafka, AWS SDK v2 |
-| Query Service | Spring Boot 3.3.5, LangChain4j 0.35.0, SSE |
-| Embedding Worker | Python 3.12, FastAPI, sentence-transformers, kafka-python |
-| Database | PostgreSQL 16 + pgvector (HNSW index, 384-dim) |
-| Message broker | Apache Kafka 3.7 (KRaft, no Zookeeper) |
-| Cache | Redis 7 (semantic cache, token bucket rate limiting, JWT blocklist) |
-| Object storage | AWS S3 / LocalStack for local dev |
-| Embedding model | `all-MiniLM-L6-v2` (384-dim, ~80MB, CPU-friendly) |
-| Tracing | OpenTelemetry Java agent + OTLP → Jaeger |
-| Metrics | Micrometer + Prometheus + Grafana |
-| Containers | Docker Compose (dev) · Helm + KEDA (Kubernetes) |
-| CI/CD | GitHub Actions → ECR → EKS via Helm |
-
----
-
-## Running Locally
-
-### Prerequisites
-- Docker and Docker Compose
-- Java 21 (for running Java services outside Docker)
-- Python 3.12 (for running the embedding worker outside Docker)
-
-### 1. Start infrastructure
+You need Docker.
 
 ```bash
-# Postgres, Redis, Kafka, LocalStack, Jaeger, Prometheus, Grafana
-docker compose up -d
+./scripts/dev-env.sh                          # creates .env with a private signing secret
+docker compose --profile full up -d --build   # the first build downloads PyTorch and the embedding model
 ```
 
-Wait for all services to be healthy:
+Open http://localhost:3001, register an organisation, upload a file, and ask about it.
+
+**By default no language model is called.** The answer is a fixed mock text and the page says so, but the sources are really retrieved. To get real answers for free, install [Ollama](https://ollama.com), run `ollama pull gemma3`, and put this in `.env`:
+
 ```bash
-docker compose ps
+LLM_MODE=openai
+OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+OPENAI_MODEL=gemma3
+OPENAI_API_KEY=ollama
 ```
 
-### 2. Build the embedding worker image
+OpenAI itself works too: set `LLM_MODE=openai` and `OPENAI_API_KEY`, and leave out the base URL.
 
-This downloads the ~80MB sentence-transformers model into the image layer (done once):
-
-```bash
-docker compose build embedding-worker
-docker compose up -d embedding-worker
-```
-
-### 3. Start the Java services
-
-Run each in a separate terminal (or use your IDE):
+<details>
+<summary>The same thing with curl</summary>
 
 ```bash
-# Terminal 1 — Auth Service
-cd auth-service && mvn spring-boot:run
+BASE=http://localhost:8090/api/v1
 
-# Terminal 2 — Ingestion Service
-cd ingestion-service && mvn spring-boot:run
-
-# Terminal 3 — Query Service
-cd query-service && mvn spring-boot:run
-
-# Terminal 4 — API Gateway
-cd api-gateway && mvn spring-boot:run
-```
-
-### Full Docker stack (optional)
-
-Build all services and run everything in containers:
-
-```bash
-docker compose --profile full build
-docker compose --profile full up -d
-```
-
----
-
-## Quick Demo
-
-```bash
-BASE=http://localhost:8090
-
-# 1. Register a tenant (creates org + admin user)
-curl -s -X POST $BASE/api/v1/auth/register \
-  -H "Content-Type: application/json" \
+TOKEN=$(curl -s $BASE/auth/register -H "Content-Type: application/json" \
   -d '{"organizationName":"Acme","slug":"acme","adminEmail":"admin@acme.com","adminPassword":"password123"}' \
-  | jq .
+  | jq -r .accessToken)
 
-# 2. Login and grab the access token
-TOKEN=$(curl -s -X POST $BASE/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email":"admin@acme.com","password":"password123"}' | jq -r .accessToken)
+JOB=$(curl -s $BASE/documents/upload -H "Authorization: Bearer $TOKEN" \
+  -F "file=@notes.txt;type=text/plain" | jq -r .jobId)
 
-# 3. Upload a document
-JOB=$(curl -s -X POST $BASE/api/v1/documents/upload \
-  -H "Authorization: Bearer $TOKEN" \
-  -F "file=@/path/to/your/document.pdf" | jq -r .jobId)
+curl -s $BASE/documents/jobs/$JOB/status -H "Authorization: Bearer $TOKEN" | jq .status
 
-# 4. Poll until COMPLETED
-curl -s "$BASE/api/v1/documents/jobs/$JOB/status" \
-  -H "Authorization: Bearer $TOKEN" | jq .status
-
-# 5. Query your document (streaming — watch tokens arrive)
-curl -N -X POST $BASE/api/v1/query \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"question":"What are the main findings in this document?"}' \
-  --no-buffer
+curl -N $BASE/query -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"question":"What are these notes about?"}'
 ```
+</details>
 
-To use a real LLM instead of the mock streamer:
-```bash
-export OPENAI_API_KEY=sk-...
-export LLM_MODE=openai
-# Restart query-service
-```
+Traces are in Jaeger at http://localhost:16686 and metrics in Prometheus at http://localhost:9090.
 
----
-
-## Observability
-
-After `docker compose up -d`:
-
-| UI | URL | Credentials |
-|---|---|---|
-| Grafana dashboards | http://localhost:3000 | admin / contextflow |
-| Jaeger traces | http://localhost:16686 | — |
-| Prometheus | http://localhost:9090 | — |
-
-The **ContextFlow Overview** dashboard is pre-provisioned and shows HTTP latency (p95/p50 by service), query execution time per tenant, semantic cache hit rate, Kafka consumer lag, embedding throughput, and JVM health.
-
----
-
-## Project Structure
-
-```
-ContextFlow/
-├── api-gateway/          # Spring Cloud Gateway — JWT validation, rate limiting
-├── auth-service/         # Tenant registration, JWT issuance, refresh token rotation
-├── ingestion-service/    # File upload → S3 → Kafka publish
-├── query-service/        # Vector search, SSE streaming, semantic cache, LLM
-├── embedding-worker/     # Python — Kafka consumer, chunking, pgvector writes
-├── helm/                 # Kubernetes Helm charts (one per service, KEDA for worker)
-├── observability/
-│   ├── prometheus/       # Scrape config for all services
-│   └── grafana/          # Pre-provisioned dashboards and datasources
-├── scripts/
-│   ├── init-db.sql       # CREATE EXTENSION vector; CREATE SCHEMA auth/ingestion
-│   └── localstack-init.sh# Create S3 bucket on LocalStack startup
-├── .github/workflows/
-│   └── ci.yml            # Test → Docker build → ECR push → EKS Helm deploy
-└── docker-compose.yml
-```
-
----
-
-## Running Tests
-
-**Java services** (requires Docker for Testcontainers — Postgres and Redis spin up automatically):
+## Test it
 
 ```bash
-# All services
-mvn test
+mvn test                                      # needs Docker: starts its own PostgreSQL and Redis
 
-# Single service
-mvn -pl auth-service test
-mvn -pl api-gateway test
-mvn -pl query-service test
-mvn -pl ingestion-service test
-```
-
-**Python embedding worker:**
-
-```bash
 cd embedding-worker
-pip install -r requirements.txt pytest pytest-asyncio httpx
-pytest tests/ -v
+pip install -r requirements-dev.txt
+ruff check . && pytest tests
+
+cd ../frontend && npm ci && npm run build
 ```
 
----
+## Decisions
 
-## Key Design Decisions
+**Tenant isolation comes from the token.** Every service checks the token's signature itself and takes the tenant id from it, never from a request field or header. Both sides of the search join filter on it. The gateway also checks whether a token was logged out; the other services do not, so Compose does not publish their ports.
 
-**Why Kafka for ingestion?** Embedding a document takes 15–30 seconds. Doing it synchronously inside the HTTP request would time out. Kafka decouples the upload acknowledgement from the embedding pipeline. The client gets a job ID immediately and polls for status.
+**An email belongs to one account.** Login asks only for email and password, so two accounts with one email would be ambiguous. This once let anyone break someone else's login by registering their address. A unique index now prevents it. The cost: registering tells you whether an address is taken, and addresses are not verified.
 
-**Why pgvector instead of a dedicated vector DB?** Keeping vectors in Postgres means chunk metadata, document records, and embeddings live in the same ACID transaction. Joins are free. No extra infrastructure to operate. The HNSW index gives sub-millisecond ANN search at this scale.
+**A refresh token works once.** A single conditional `UPDATE` picks the winner when several requests use the same token at the same moment. Refresh and logout lock the user's row, so a logout cannot miss a token that is just being issued.
 
-**Why semantic cache?** LLM calls are slow (~2s) and expensive. The same question asked twice by the same tenant (normalized, lowercased, SHA-256 keyed) returns the cached answer word-by-word in milliseconds — preserving the streaming UX while bypassing the full pipeline.
+**The answer cache remembers a model call, not a question.** The key covers the tenant, the model and its settings, the ids of the retrieved chunks, and the exact prompt. Search runs every time, so when documents change what is retrieved, the old answer is no longer found. It saves the model call, not the search.
 
-**Why a single embedding model for both indexing and querying?** The query-service calls the embedding-worker's `/embed` endpoint rather than running its own model instance. This guarantees query vectors and document chunk vectors are always in the same vector space — a subtle but critical correctness requirement.
+**A stream always ends with `done` or `error`.** One class writes to the client. A separate timer ends answers that take too long, because Spring's own timeout arrives after the stream can no longer be written to.
 
-**Why centralize JWT validation in the gateway?** In Phases 1–3, each service validated JWTs independently. Phase 4 moves this to the gateway, where the Redis blocklist check also happens. Downstream services trust the `X-User-Id`/`X-Tenant-Id`/`X-User-Role` headers injected by the gateway — headers that are stripped from any client-supplied values before routing.
+**PostgreSQL holds the vectors.** Chunks sit next to the documents they came from, so one query can filter by tenant and join to the filename, with no second database to run.
+
+## What does not work yet
+
+**Documents can get stuck.** This is next to be fixed, starting with a test that kills the worker on purpose:
+
+- If the worker crashes while handling several documents, the ones after it can stay `PENDING` for ever.
+- A crash between saving chunks and marking the document finished leaves it `PROCESSING` for ever.
+- A failed document is marked `FAILED` and is not retried once a later one succeeds.
+- If Kafka is down during an upload, the event can be lost and the document stays `PENDING`.
+
+**Also missing or limited:**
+
+- Documents cannot be deleted or replaced.
+- Search quality has not been measured. Search uses vectors only, with no keyword search or reranking.
+- The embedding model reads at most 256 tokens, and dense 1,000-character chunks can exceed that. The rest is not searchable.
+- If the user leaves mid-answer, the model provider still finishes generating it.
+- A suspended user keeps access until their token expires, at most 15 minutes.
+- Scanned PDFs need OCR, which is not included.
+- The Grafana dashboard has panels for metrics that are not collected, including latency percentiles and Kafka lag.
+- Spring Boot 3.3 and Spring Cloud 2023.0 no longer receive free updates, and `kafka-python-ng` is archived.
+- There is no cloud deployment. Earlier Helm charts and an AWS deploy job had never been run, so they were removed.
+
+## Layout
+
+```
+api-gateway/         Spring Cloud Gateway: token check, rate limits, CORS
+auth-service/        organisations, users, login, refresh, logout
+ingestion-service/   uploads, document status, database migrations for documents and chunks
+query-service/       search, prompt, model call, streaming, answer cache
+embedding-worker/    Python: text extraction, chunking, embeddings
+frontend/            React
+observability/       Prometheus and Grafana configuration
+```
+
+Built with the help of AI coding agents.
