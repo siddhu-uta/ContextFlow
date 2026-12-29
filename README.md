@@ -76,17 +76,19 @@ cd ../frontend && npm ci && npm run build
 
 ## Decisions
 
-**Tenant isolation comes from the token.** Every service checks the token's signature itself and takes the tenant id from it, never from a request field or header. Both sides of the search join filter on it. The gateway also checks whether a token was logged out; the other services do not, so Compose does not publish their ports.
+**Tenant isolation comes from the token.** The gateway and the three Java services behind it each check the token's signature, and take the tenant id from it, never from a request field or header. Both sides of the search join filter on it. The gateway and the auth service also check whether a token was logged out. Ingestion and query do not, so Compose does not publish their ports. The embedding worker checks no token at all: it only turns text into vectors, and its port is open to this machine only.
 
 **An email belongs to one account.** Login asks only for email and password, so two accounts with one email would be ambiguous. This once let anyone break someone else's login by registering their address. A unique index now prevents it. The cost: registering tells you whether an address is taken, and addresses are not verified.
 
-**A refresh token works once.** A single conditional `UPDATE` picks the winner when several requests use the same token at the same moment. Refresh and logout lock the user's row, so a logout cannot miss a token that is just being issued.
+**A refresh token works once.** A single conditional `UPDATE` picks the winner when several requests use the same token at the same moment. Refresh and logout lock the user's row, so a logout cannot miss a token that is just being issued. Logging out ends the current session at once. The user's other sessions can no longer refresh, but their access tokens last until they expire, at most 15 minutes.
 
 **The answer cache remembers a model call, not a question.** The key covers the tenant, the model and its settings, the ids of the retrieved chunks, and the exact prompt. Search runs every time, so when documents change what is retrieved, the old answer is no longer found. It saves the model call, not the search.
 
-**A stream always ends with `done` or `error`.** One class writes to the client. A separate timer ends answers that take too long, because Spring's own timeout arrives after the stream can no longer be written to.
+**A stream always ends with `done` or `error`.** One class writes to the client. A separate timer ends answers that take too long, because Spring's own timeout arrives after the stream can no longer be written to. The time limit includes waiting for a free worker.
 
 **PostgreSQL holds the vectors.** Chunks sit next to the documents they came from, so one query can filter by tenant and join to the filename, with no second database to run.
+
+**Search compares every chunk of one tenant, without a vector index.** The first version used an HNSW index, which finds the nearest chunks across all tenants and filters afterwards. In a test with 35,500 synthetic chunks, a tenant with 5,000 of them got no results, because another tenant's chunks were closer to the question. Exact search returned all five, in about 1.5 ms for that tenant and 7 ms for one with 30,000 chunks. The time grows with the tenant's size, so a very large tenant would need an index of its own.
 
 ## What does not work yet
 
@@ -97,8 +99,11 @@ cd ../frontend && npm ci && npm run build
 - A failed document is marked `FAILED` and is not retried once a later one succeeds.
 - If Kafka is down during an upload, the event can be lost and the document stays `PENDING`.
 
+- If an error stops the worker's Kafka consumer, uploads are not processed until the worker is restarted. Its health check then fails, but nothing restarts it.
+
 **Also missing or limited:**
 
+- The web page does not renew its access token, so users have to sign in again after 15 minutes.
 - Documents cannot be deleted or replaced.
 - Search quality has not been measured. Search uses vectors only, with no keyword search or reranking.
 - The embedding model reads at most 256 tokens, and dense 1,000-character chunks can exceed that. The rest is not searchable.
