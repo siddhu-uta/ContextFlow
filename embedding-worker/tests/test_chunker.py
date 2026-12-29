@@ -4,9 +4,14 @@ Unit tests for the sliding-window text chunker.
 All tests run in-process with no external dependencies.
 """
 
-import pytest
-from processor.chunker import chunk_pages, _chunk_text, _normalize_whitespace, _estimate_tokens
+from itertools import pairwise
 
+from processor.chunker import (
+    _chunk_text,
+    _estimate_tokens,
+    _normalize_whitespace,
+    chunk_pages,
+)
 
 # ── _normalize_whitespace ─────────────────────────────────────────────────────
 
@@ -144,3 +149,12 @@ def test_chunk_pages_preserves_all_fields():
     assert "char_start" in chunk
     assert "char_end" in chunk
     assert "token_count" in chunk
+
+
+def test_last_chunk_is_not_a_repeat_of_the_one_before():
+    for length in (300, 1000, 1001, 2500):
+        text = ("word " * length)[:length].strip()
+        chunks = _chunk_text(text, chunk_size=250, overlap=50)
+        for previous, current in pairwise(chunks):
+            assert current["char_end"] > previous["char_end"]
+        assert chunks[-1]["char_end"] == len(text)

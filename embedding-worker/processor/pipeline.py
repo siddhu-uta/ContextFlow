@@ -68,7 +68,7 @@ def process(event: DocumentUploadedEvent) -> int:
         return count
 
     except Exception as exc:
-        logger.exception("Failed to process document %s: %s", document_id, exc)
+        logger.exception("Failed to process document %s", document_id)
         update_document_status(document_id, "FAILED", error_message=str(exc))
         raise
 

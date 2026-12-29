@@ -4,8 +4,8 @@ Sliding-window text chunker.
 chunk_size: target characters per chunk
 overlap: characters of context carried over into the next chunk (~20% of chunk_size)
 
-Each chunk includes its source page number and character offsets so the Query
-Service can reconstruct citations in Phase 3.
+Each chunk includes its source page number for citations. Character offsets count
+from the start of the page after whitespace is collapsed, not in the original file.
 """
 
 import re
@@ -61,6 +61,10 @@ def _chunk_text(text: str, chunk_size: int, overlap: int) -> list[Chunk]:
                 "char_end": end,
                 "token_count": _estimate_tokens(chunk_content),
             })
+
+        # The last chunk already reaches the end; sliding again would only repeat its tail.
+        if end == len(text):
+            break
 
         # Slide forward, keeping `overlap` chars of context.
         # If end - overlap <= start the text is shorter than overlap; stop.

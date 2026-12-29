@@ -1,5 +1,6 @@
-import tempfile
 import logging
+import os
+import tempfile
 from pathlib import Path
 
 import boto3
@@ -24,13 +25,12 @@ def _make_client():
 def download_document(s3_key: str) -> str:
     """Downloads a document from S3 to a temp file. Returns the temp file path."""
     suffix = Path(s3_key).suffix or ".bin"
-    tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        try:
+            _make_client().download_fileobj(settings.s3_bucket, s3_key, tmp)
+        except Exception:
+            os.unlink(tmp.name)
+            raise
 
-    try:
-        client = _make_client()
-        client.download_fileobj(settings.s3_bucket, s3_key, tmp)
-        tmp.flush()
-        logger.info("Downloaded s3://%s/%s -> %s", settings.s3_bucket, s3_key, tmp.name)
-        return tmp.name
-    finally:
-        tmp.close()
+    logger.info("Downloaded s3://%s/%s -> %s", settings.s3_bucket, s3_key, tmp.name)
+    return tmp.name

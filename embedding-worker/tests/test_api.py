@@ -5,10 +5,11 @@ Model loading and the Kafka consumer thread are mocked so these tests
 run without GPU, a running Kafka broker, or a database connection.
 """
 
+from unittest.mock import MagicMock, patch
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from unittest.mock import MagicMock, patch
 
 import embeddings.embedder as embedder_module
 

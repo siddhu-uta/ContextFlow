@@ -5,13 +5,13 @@ The SentenceTransformer model is mocked throughout — these tests verify
 the wiring between embed_chunks() and the model, not the model itself.
 """
 
+from unittest.mock import MagicMock, patch
+
 import numpy as np
 import pytest
-from unittest.mock import MagicMock, patch
 
 import embeddings.embedder as embedder_module
 from embeddings.embedder import embed_chunks, load_model
-
 
 EMBEDDING_DIM = 384
 
