@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/root/.m2 \
 # ── Runtime ──────────────────────────────────────────────────────────────────
 FROM eclipse-temurin:21-jre-jammy
 ARG OTEL_VERSION=2.4.0
-ADD https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v${OTEL_VERSION}/opentelemetry-javaagent.jar /otel-javaagent.jar
+ADD --chmod=644 https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v${OTEL_VERSION}/opentelemetry-javaagent.jar /otel-javaagent.jar
 
 RUN groupadd -r app && useradd -r -g app app
 WORKDIR /app

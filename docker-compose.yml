@@ -93,8 +93,8 @@ services:
       - COLLECTOR_OTLP_ENABLED=true
     ports:
       - "127.0.0.1:16686:16686"  # Jaeger UI
-      - "127.0.0.1:4317:4317"    # OTLP gRPC  (Java services send traces here)
-      - "127.0.0.1:4318:4318"    # OTLP HTTP  (Python worker uses this)
+      - "127.0.0.1:4317:4317"    # OTLP gRPC  (Python worker sends traces here)
+      - "127.0.0.1:4318:4318"    # OTLP HTTP  (Java services send traces here)
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:16686/"]
       interval: 10s
@@ -191,7 +191,7 @@ services:
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - JWT_SECRET=${JWT_SECRET:?run ./scripts/dev-env.sh first}
       - OTEL_SERVICE_NAME=auth-service
-      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
       - OTEL_METRICS_EXPORTER=none
       - OTEL_LOGS_EXPORTER=none
     depends_on:
@@ -227,7 +227,7 @@ services:
       - INGESTION_S3_SECRET_KEY=${INGESTION_S3_SECRET_KEY:-test}
       - JWT_SECRET=${JWT_SECRET:?run ./scripts/dev-env.sh first}
       - OTEL_SERVICE_NAME=ingestion-service
-      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
       - OTEL_METRICS_EXPORTER=none
       - OTEL_LOGS_EXPORTER=none
     depends_on:
@@ -251,6 +251,8 @@ services:
       context: .
       dockerfile: query-service/Dockerfile
     container_name: contextflow-query-service
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # lets Linux reach a model server on the host too
     # Not published: requests go through the gateway, which checks for logged-out tokens
     expose:
       - "8084"
@@ -268,7 +270,7 @@ services:
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
       - OTEL_SERVICE_NAME=query-service
-      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
       - OTEL_METRICS_EXPORTER=none
       - OTEL_LOGS_EXPORTER=none
     depends_on:
@@ -280,6 +282,12 @@ services:
         condition: service_healthy
       embedding-worker:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8084/actuator/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     profiles:
       - full
 
@@ -298,7 +306,7 @@ services:
       - GATEWAY_INGESTION_SERVICE_URL=http://ingestion-service:8082
       - GATEWAY_QUERY_SERVICE_URL=http://query-service:8084
       - OTEL_SERVICE_NAME=api-gateway
-      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
       - OTEL_METRICS_EXPORTER=none
       - OTEL_LOGS_EXPORTER=none
     depends_on:
@@ -321,7 +329,7 @@ services:
       api-gateway:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:80/"]
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:80/"]
       interval: 10s
       timeout: 5s
       retries: 3
