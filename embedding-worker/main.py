@@ -10,7 +10,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
@@ -48,13 +48,13 @@ def _configure_tracing() -> None:
 async def lifespan(app: FastAPI):
     _configure_tracing()
     load_model()
-    consumer_thread = start_consumer_thread()
+    app.state.consumer_thread = start_consumer_thread()
     logger.info("Embedding worker ready.")
 
     yield
 
     stop_consumer()
-    consumer_thread.join(timeout=10)
+    app.state.consumer_thread.join(timeout=10)
     logger.info("Embedding worker stopped.")
 
 
@@ -76,9 +76,10 @@ def health():
 
 @app.get("/ready")
 def ready():
-    """Kubernetes readiness probe — confirm model is loaded."""
+    """Ready means both jobs work: embedding questions and reading uploads from Kafka."""
     from embeddings.embedder import _model
     if _model is None:
-        from fastapi import HTTPException
         raise HTTPException(status_code=503, detail="Model not loaded")
+    if not app.state.consumer_thread.is_alive():
+        raise HTTPException(status_code=503, detail="Kafka consumer stopped")
     return {"status": "ready"}
