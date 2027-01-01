@@ -69,7 +69,7 @@ mvn test                                      # needs Docker: starts its own Pos
 
 cd embedding-worker
 pip install -r requirements-dev.txt
-ruff check . && pytest tests
+ruff check . && pytest tests                  # needs Docker: starts its own Kafka and PostgreSQL
 
 cd ../frontend && npm ci && npm run build
 ```
@@ -90,12 +90,12 @@ cd ../frontend && npm ci && npm run build
 
 **Search compares every chunk of one tenant, without a vector index.** The first version used an HNSW index, which finds the nearest chunks across all tenants and filters afterwards. In a test with 35,500 synthetic chunks, a tenant with 5,000 of them got no results, because another tenant's chunks were closer to the question. Exact search returned all five, in about 1.5 ms for that tenant and 7 ms for one with 30,000 chunks. The time grows with the tenant's size, so a very large tenant would need an index of its own.
 
+**A crashed worker continues where it stopped.** It used to tell Kafka that a whole batch was done after the first document, so a crash lost the rest. Each document is now confirmed on its own, after its chunks are saved. If the worker stops between the two, it gets the document again, sees the chunks and only marks it `COMPLETED`. [A test](embedding-worker/tests/test_crash.py) kills the worker with `kill -9` at these points, with a real Kafka and PostgreSQL. Documents that got stuck before this fix stay stuck.
+
 ## What does not work yet
 
-**Documents can get stuck.** This is next to be fixed, starting with a test that kills the worker on purpose:
+**Documents can still get stuck:**
 
-- If the worker crashes while handling several documents, the ones after it can stay `PENDING` for ever.
-- A crash between saving chunks and marking the document finished leaves it `PROCESSING` for ever.
 - A failed document is marked `FAILED` and is not retried once a later one succeeds.
 - If Kafka is down during an upload, the event can be lost and the document stays `PENDING`.
 
