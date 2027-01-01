@@ -35,6 +35,8 @@ def process(event: DocumentUploadedEvent) -> int:
     # Idempotency: skip if already processed (at-least-once Kafka delivery)
     if document_has_chunks(document_id):
         logger.warning("Document %s already has chunks — skipping", document_id)
+        # A crash after saving the chunks leaves the document PROCESSING
+        update_document_status(document_id, "COMPLETED")
         return 0
 
     update_document_status(document_id, "PROCESSING")
